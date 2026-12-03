@@ -151,7 +151,7 @@ func (a *HookAuth) SaveUser() (*users.User, error) {
 			RedirectAfterCopyMove: a.Settings.Defaults.RedirectAfterCopyMove,
 			Sorting:               a.Settings.Defaults.Sorting,
 			Perm:                  a.Settings.Defaults.Perm,
-			Commands:              a.Settings.Defaults.Commands,
+			Commands:              slices.Clone(a.Settings.Defaults.Commands),
 			DateFormat:            a.Settings.Defaults.DateFormat,
 			HideDotfiles:          a.Settings.Defaults.HideDotfiles,
 		}
@@ -284,5 +284,5 @@ func (hf *hookFields) GetArray(k string, dv []string) []string {
 	if ok && strings.TrimSpace(val) != "" {
 		return strings.Split(val, " ")
 	}
-	return dv
+	return slices.Clone(dv)
 }

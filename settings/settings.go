@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"io/fs"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,6 +44,51 @@ type Settings struct {
 // GetRules implements rules.Provider.
 func (s *Settings) GetRules() []rules.Rule {
 	return s.Rules
+}
+
+// Clone returns a deep copy of the settings. Mutable fields (byte slices,
+// slices and maps) are copied so that callers cannot mutate the values held by
+// the storage backend by accident.
+func (s *Settings) Clone() *Settings {
+	if s == nil {
+		return nil
+	}
+
+	clone := *s
+	clone.Key = slices.Clone(s.Key)
+	clone.Defaults = s.Defaults.Clone()
+	clone.Shell = slices.Clone(s.Shell)
+	clone.Rules = cloneRules(s.Rules)
+	clone.Commands = cloneCommands(s.Commands)
+	return &clone
+}
+
+func cloneRules(in []rules.Rule) []rules.Rule {
+	if in == nil {
+		return nil
+	}
+
+	out := make([]rules.Rule, len(in))
+	copy(out, in)
+	for i := range out {
+		if out[i].Regexp != nil {
+			regexp := *out[i].Regexp
+			out[i].Regexp = &regexp
+		}
+	}
+	return out
+}
+
+func cloneCommands(in map[string][]string) map[string][]string {
+	if in == nil {
+		return nil
+	}
+
+	out := make(map[string][]string, len(in))
+	for event, commands := range in {
+		out[event] = slices.Clone(commands)
+	}
+	return out
 }
 
 // Server specific settings.

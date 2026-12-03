@@ -154,3 +154,24 @@ func TestHookSaveUserRespectsExplicitScope(t *testing.T) {
 		t.Errorf("explicit hook scope should win, got %q", u.Scope)
 	}
 }
+
+// When the hook does not provide user.commands, GetUser falls back to the
+// provided user's commands. That fallback must be a copy: otherwise the
+// provisioned user and the user it was derived from share one backing array.
+func TestHookGetUserCopiesDefaultCommands(t *testing.T) {
+	t.Parallel()
+
+	original := &users.User{
+		Username: "alice",
+		Password: "pw",
+		Commands: []string{"git"},
+	}
+	a := &HookAuth{Fields: hookFields{Values: map[string]string{}}}
+
+	user := a.GetUser(original)
+	user.Commands = append(user.Commands, "svn")
+
+	if len(original.Commands) != 1 || original.Commands[0] != "git" {
+		t.Errorf("hook user commands changed the original user's commands: %v", original.Commands)
+	}
+}

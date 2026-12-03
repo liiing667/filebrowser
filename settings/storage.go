@@ -26,10 +26,15 @@ func NewStorage(back StorageBackend) *Storage {
 
 // Get returns the settings for the current instance.
 func (s *Storage) Get() (*Settings, error) {
-	set, err := s.back.Get()
+	stored, err := s.back.Get()
 	if err != nil {
 		return nil, err
 	}
+
+	// Work on a copy: callers mutate the returned settings (for example when
+	// an admin edits the defaults), and that must not leak into the backend's
+	// value before a save succeeds.
+	set := stored.Clone()
 
 	if set.UserHomeBasePath == "" {
 		set.UserHomeBasePath = DefaultUsersHomeBasePath
@@ -109,7 +114,10 @@ func (s *Storage) Save(set *Settings) error {
 		}
 	}
 
-	err := s.back.Save(set)
+	// Hand the backend an independent copy. Backends that keep the pointer
+	// (rather than serializing it) must not share mutable settings slices with
+	// the caller.
+	err := s.back.Save(set.Clone())
 	if err != nil {
 		return err
 	}

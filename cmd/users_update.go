@@ -60,6 +60,9 @@ options you want to change.`,
 			Perm:                  user.Perm,
 			Sorting:               user.Sorting,
 			Commands:              user.Commands,
+			DateFormat:            user.DateFormat,
+			HideDotfiles:          user.HideDotfiles,
+			AceEditorTheme:        user.AceEditorTheme,
 		}
 
 		err = getUserDefaults(flags, &defaults, false)
@@ -67,27 +70,16 @@ options you want to change.`,
 			return err
 		}
 
-		user.Scope = defaults.Scope
-		user.Locale = defaults.Locale
-		user.ViewMode = defaults.ViewMode
-		user.SingleClick = defaults.SingleClick
-		user.RedirectAfterCopyMove = defaults.RedirectAfterCopyMove
-		user.Perm = defaults.Perm
-		user.Commands = defaults.Commands
-		user.Sorting = defaults.Sorting
-		user.LockPassword, err = flags.GetBool("lockPassword")
-		if err != nil {
-			return err
-		}
+		// Start from the user's current values and layer only the flags the
+		// administrator actually set on top. Otherwise the flag defaults would
+		// silently reset unrelated fields such as permissions or preferences.
+		defaults.Apply(user)
 
-		user.DateFormat, err = flags.GetBool("dateFormat")
-		if err != nil {
-			return err
-		}
-
-		user.HideDotfiles, err = flags.GetBool("hideDotfiles")
-		if err != nil {
-			return err
+		if flags.Changed("lockPassword") {
+			user.LockPassword, err = flags.GetBool("lockPassword")
+			if err != nil {
+				return err
+			}
 		}
 
 		if newUsername != "" {
