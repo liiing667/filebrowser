@@ -41,14 +41,61 @@ func (f *FileCache) Store(_ context.Context, key string, value []byte) error {
 		return err
 	}
 
-	if err := afero.WriteFile(f.fs, fileName, value, 0700); err != nil {
+	// Write to a private temporary file in the same shard directory and
+	// publish it with an atomic rename. The destination is never truncated
+	// while the new generation is still being written, so readers can only
+	// observe the previous complete value or the new complete value.
+	tmp, err := afero.TempFile(f.fs, filepath.Dir(fileName), ".cache-*")
+	if err != nil {
 		return err
+	}
+	tmpName := tmp.Name()
+	published := false
+	defer func() {
+		if !published {
+			_ = f.fs.Remove(tmpName)
+		}
+	}()
+
+	n, err := tmp.Write(value)
+	if err == nil && n != len(value) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := f.fs.Chmod(tmpName, 0700); err != nil {
+		return err
+	}
+	if err := f.fs.Rename(tmpName, fileName); err != nil {
+		return err
+	}
+	published = true
+
+	// Persist the directory entry as well when the filesystem supports syncing
+	// directories. A failure here does not affect the atomic visibility of the
+	// already-renamed cache entry.
+	if dir, err := f.fs.Open(filepath.Dir(fileName)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
 	}
 
 	return nil
 }
 
 func (f *FileCache) Load(_ context.Context, key string) (value []byte, exist bool, err error) {
+	mu := f.getScopedLocks(key)
+	mu.Lock()
+	defer mu.Unlock()
+
 	r, ok, err := f.open(key)
 	if err != nil || !ok {
 		return nil, ok, err
