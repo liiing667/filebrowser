@@ -3,6 +3,7 @@ package users
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -11,11 +12,14 @@ import (
 
 // ValidateAndHashPwd validates and hashes a password.
 func ValidateAndHashPwd(password string, minimumLength uint) (string, error) {
-	if uint(len(password)) < minimumLength {
+	// The length is measured in user-perceived characters (runes), not in
+	// UTF-8 bytes, so that multi-byte characters (e.g. CJK) cannot inflate
+	// a short password past the minimum length.
+	if uint(utf8.RuneCountInString(password)) < minimumLength {
 		return "", fberrors.ErrShortPassword{MinimumLength: minimumLength}
 	}
 
-	if _, ok := commonPasswords[password]; ok {
+	if isCommonPassword(password) {
 		return "", fberrors.ErrEasyPassword
 	}
 
