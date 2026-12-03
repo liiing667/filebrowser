@@ -25,6 +25,11 @@ type data struct {
 	user     *users.User
 	raw      interface{}
 
+	// shareAuth is set only for public share requests. Downloads use it to
+	// revalidate the link while content is being streamed; regular
+	// authenticated downloads leave it nil and are unaffected.
+	shareAuth *shareAuthorization
+
 	// checkerPrefix is prepended to every path before evaluating rules. It is
 	// set when the user's filesystem has been rebased onto a subdirectory (as
 	// done for public shares), so that rules — which are relative to the user's

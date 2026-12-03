@@ -127,7 +127,7 @@ func withUser(fn handleFunc) handleFunc {
 		}
 
 		expiresSoon := tk.ExpiresAt != nil && time.Until(tk.ExpiresAt.Time) < time.Hour
-		updated := tk.IssuedAt != nil && tk.IssuedAt.Unix() < d.store.Users.LastUpdate(tk.User.ID)
+		updated := tk.IssuedAt != nil && tk.IssuedAt.UnixNano() < d.store.Users.LastUpdate(tk.User.ID)
 
 		if expiresSoon || updated {
 			w.Header().Add("X-Renew-Token", "true")

@@ -100,7 +100,7 @@ func (s *Storage) Update(user *User, fields ...string) error {
 	}
 
 	s.mux.Lock()
-	s.updated[user.ID] = time.Now().Unix()
+	s.updated[user.ID] = time.Now().UnixNano()
 	s.mux.Unlock()
 	return nil
 }
@@ -111,7 +111,14 @@ func (s *Storage) Save(user *User) error {
 		return err
 	}
 
-	return s.back.Save(user)
+	if err := s.back.Save(user); err != nil {
+		return err
+	}
+
+	s.mux.Lock()
+	s.updated[user.ID] = time.Now().UnixNano()
+	s.mux.Unlock()
+	return nil
 }
 
 // SaveProvisioned saves a user that is being provisioned (via signup, proxy
@@ -154,7 +161,11 @@ func (s *Storage) Delete(id interface{}) error {
 			return fberrors.ErrRootUserDeletion
 		}
 
-		return s.back.DeleteByUsername(id)
+		if err := s.back.DeleteByUsername(id); err != nil {
+			return err
+		}
+		s.markUpdated(user.ID)
+		return nil
 	case uint:
 		user, err := s.back.GetBy(id)
 		if err != nil {
@@ -164,10 +175,20 @@ func (s *Storage) Delete(id interface{}) error {
 			return fberrors.ErrRootUserDeletion
 		}
 
-		return s.back.DeleteByID(id)
+		if err := s.back.DeleteByID(id); err != nil {
+			return err
+		}
+		s.markUpdated(user.ID)
+		return nil
 	default:
 		return fberrors.ErrInvalidDataType
 	}
+}
+
+func (s *Storage) markUpdated(id uint) {
+	s.mux.Lock()
+	s.updated[id] = time.Now().UnixNano()
+	s.mux.Unlock()
 }
 
 // LastUpdate gets the timestamp for the last update of an user.

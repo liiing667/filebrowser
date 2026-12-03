@@ -3,6 +3,7 @@ package fbhttp
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -137,7 +138,7 @@ func getFiles(d *data, path, commonPath string) ([]archives.FileInfo, error) {
 			FileInfo:      info,
 			NameInArchive: nameInArchive,
 			Open: func() (fs.File, error) {
-				return d.user.Fs.Open(path)
+				return d.openFile(path)
 			},
 		})
 	}
@@ -169,6 +170,13 @@ func getFiles(d *data, path, commonPath string) ([]archives.FileInfo, error) {
 }
 
 func rawDirHandler(w http.ResponseWriter, r *http.Request, d *data, file *files.FileInfo) (int, error) {
+	if d.shareAuth != nil {
+		if err := d.shareAuth.check(); err != nil {
+			return errToStatus(err), err
+		}
+		w.Header().Set("Cache-Control", "no-store")
+	}
+
 	filenames, err := parseQueryFiles(r, file, d.user)
 	if err != nil {
 		return http.StatusInternalServerError, err
@@ -216,7 +224,16 @@ func rawDirHandler(w http.ResponseWriter, r *http.Request, d *data, file *files.
 	return 0, nil
 }
 
-func rawFileHandler(w http.ResponseWriter, r *http.Request, file *files.FileInfo) (int, error) {
+func rawFileHandler(w http.ResponseWriter, r *http.Request, file *files.FileInfo, guards ...func() error) (int, error) {
+	if len(guards) > 0 && guards[0] != nil {
+		// Catch a revocation that landed after the request was authorized but
+		// before any response bytes were written, so it can still be reported
+		// with a proper status instead of a truncated 200.
+		if err := guards[0](); err != nil {
+			return errToStatus(err), err
+		}
+	}
+
 	fd, err := file.Fs.Open(file.Path)
 	if err != nil {
 		return http.StatusInternalServerError, err
@@ -226,7 +243,17 @@ func rawFileHandler(w http.ResponseWriter, r *http.Request, file *files.FileInfo
 	setContentDisposition(w, r, file)
 	w.Header().Add("Content-Security-Policy", `script-src 'none';`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "private")
-	http.ServeContent(w, r, file.Name, file.ModTime, fd)
+
+	var content io.ReadSeeker = fd
+	if len(guards) > 0 && guards[0] != nil {
+		// A public-share response is authorization-sensitive: after the link is
+		// revoked or changed, a local cache must not be able to replay it.
+		w.Header().Set("Cache-Control", "no-store")
+		content = &guardedReadSeeker{ReadSeeker: fd, check: guards[0]}
+	} else {
+		w.Header().Set("Cache-Control", "private")
+	}
+
+	http.ServeContent(w, r, file.Name, file.ModTime, content)
 	return 0, nil
 }

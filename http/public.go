@@ -17,7 +17,7 @@ import (
 var withHashFile = func(fn handleFunc) handleFunc {
 	return func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 		id, ifPath := ifPathWithName(r)
-		link, err := d.store.Share.GetByHash(id)
+		link, linkGeneration, err := d.store.Share.GetByHashState(id)
 		if err != nil {
 			return errToStatus(err), err
 		}
@@ -56,6 +56,12 @@ var withHashFile = func(fn handleFunc) handleFunc {
 		// filesystem and checkerPrefix below, and a stored path that is not
 		// "/"-separated would make the two disagree on Windows.
 		basePath := slashClean(link.Path)
+
+		// Keep the authorization result tied to the link generation that
+		// produced it. The download handler revalidates this while streaming,
+		// so a later revocation or permission change cannot silently finish an
+		// already-started transfer with the old authorization.
+		d.shareAuth = newShareAuthorization(d, r, link, linkGeneration, basePath)
 
 		// file relative path
 		filePath := ""
@@ -131,7 +137,7 @@ var publicShareHandler = withHashFile(func(w http.ResponseWriter, r *http.Reques
 var publicDlHandler = withHashFile(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 	file := d.raw.(*files.FileInfo)
 	if !file.IsDir {
-		return rawFileHandler(w, r, file)
+		return rawFileHandler(w, r, file, d.shareAuth.check)
 	}
 
 	return rawDirHandler(w, r, d, file)
