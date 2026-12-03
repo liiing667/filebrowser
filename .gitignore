@@ -10,6 +10,7 @@ rice-box.go
 
 .DS_Store
 node_modules
+.gocache/
 
 # local env files
 .env.local

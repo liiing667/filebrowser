@@ -29,11 +29,11 @@ func TestTusPatchEnforcesUploadLength(t *testing.T) {
 
 	cache := newMemoryUploadCache()
 	t.Cleanup(cache.Close)
-	post := handle(tusPostHandler(cache), "", st, &settings.Server{})
-	patch := handle(tusPatchHandler(cache), "", st, &settings.Server{})
+	post := handle(tusPostHandler(cache), "/api/tus", st, &settings.Server{})
+	patch := handle(tusPatchHandler(cache), "/api/tus", st, &settings.Server{})
 
 	patchReq := func(body string) *httptest.ResponseRecorder {
-		req, _ := http.NewRequest(http.MethodPatch, "/file.txt", strings.NewReader(body))
+		req, _ := http.NewRequest(http.MethodPatch, recPost.Header().Get("Location"), strings.NewReader(body))
 		req.Header.Set("X-Auth", signed)
 		req.Header.Set("Content-Type", "application/offset+octet-stream")
 		req.Header.Set("Upload-Offset", "0")
@@ -43,13 +43,16 @@ func TestTusPatchEnforcesUploadLength(t *testing.T) {
 	}
 
 	// Create an upload that declares only 5 bytes.
-	reqPost, _ := http.NewRequest(http.MethodPost, "/file.txt", http.NoBody)
+	reqPost, _ := http.NewRequest(http.MethodPost, "/api/tus/file.txt", http.NoBody)
 	reqPost.Header.Set("X-Auth", signed)
 	reqPost.Header.Set("Upload-Length", "5")
 	recPost := httptest.NewRecorder()
 	post.ServeHTTP(recPost, reqPost)
 	if recPost.Code != http.StatusCreated {
 		t.Fatalf("POST expected 201, got %d body=%q", recPost.Code, recPost.Body.String())
+	}
+	if recPost.Header().Get("Location") == "" {
+		t.Fatal("POST missing Location header")
 	}
 
 	// A body far larger than the declared length must be rejected, and nothing

@@ -26,6 +26,7 @@ func newTusTestServer(t *testing.T, st *storage.Storage, cache UploadCache) *htt
 	post := handle(tusPostHandler(cache), "/api/tus", st, server)
 	head := handle(tusHeadHandler(cache), "/api/tus", st, server)
 	patch := handle(tusPatchHandler(cache), "/api/tus", st, server)
+	delete := handle(tusDeleteHandler(cache), "/api/tus", st, server)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/tus/", func(w http.ResponseWriter, r *http.Request) {
@@ -36,6 +37,8 @@ func newTusTestServer(t *testing.T, st *storage.Storage, cache UploadCache) *htt
 			head.ServeHTTP(w, r)
 		case http.MethodPatch:
 			patch.ServeHTTP(w, r)
+		case http.MethodDelete:
+			delete.ServeHTTP(w, r)
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
@@ -52,6 +55,7 @@ type tusTestFixture struct {
 	client *http.Client
 	token  string
 	scope  string
+	cache  UploadCache
 }
 
 func newTusTestFixture(t *testing.T) *tusTestFixture {
@@ -76,6 +80,7 @@ func newTusTestFixture(t *testing.T) *tusTestFixture {
 		client: srv.Client(),
 		token:  signToken(t, perm, key),
 		scope:  userScope,
+		cache:  cache,
 	}
 }
 

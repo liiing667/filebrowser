@@ -1,6 +1,8 @@
 package fbhttp
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +22,37 @@ import (
 // beyond that the body is not worth reading just to throw away.
 const maxPatchDrainBytes = 32 << 20 // 32MB
 
+// uploadSessionQuery is the query parameter carrying the unique upload
+// session id in every TUS Location URL. It turns the path-only upload cache
+// key into a (user, path, session) key, so aborted same-name uploads can no
+// longer overwrite each other's cache records and partial files.
+const uploadSessionQuery = "uploadSession"
+
+// newUploadSessionID mints an unpredictable, URL-safe session identifier.
+// Randomness means a client that lost its Location URL cannot guess or hijack
+// another in-flight session for the same path.
+func newUploadSessionID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand failing on a healthy host is not recoverable; the server
+		// cannot safely keep issuing guessable identifiers.
+		panic(fmt.Sprintf("failed to generate upload session id: %v", err))
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// uploadSessionKey builds the (user, path, session) cache key for a request.
+// The session id comes from the Location URL the creation response handed
+// out; an empty/unknown id simply fails the cache lookup with 404, which is
+// the correct answer for a request that belongs to no known session.
+func uploadSessionKey(d *data, realPath string, r *http.Request) uploadKey {
+	return uploadKey{
+		UserID:    d.user.ID,
+		Path:      realPath,
+		SessionID: r.URL.Query().Get(uploadSessionQuery),
+	}
+}
+
 // drainRequestBody discards what the client already put on the wire for a
 // request the handler answered without reading. net/http only drains 256KiB on
 // its own before giving up and closing the connection, and a connection closed
@@ -34,7 +67,7 @@ func drainRequestBody(r *http.Request) {
 }
 
 // keepUploadActive periodically touches the cache entry to prevent eviction during transfer
-func keepUploadActive(cache UploadCache, filePath string) func() {
+func keepUploadActive(cache UploadCache, key uploadKey) func() {
 	stop := make(chan bool)
 
 	go func() {
@@ -46,7 +79,7 @@ func keepUploadActive(cache UploadCache, filePath string) func() {
 			case <-stop:
 				return
 			case <-ticker.C:
-				cache.Touch(filePath)
+				cache.Touch(key)
 			}
 		}
 	}()
@@ -60,6 +93,11 @@ func tusPostHandler(cache UploadCache) handleFunc {
 	return withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 		if !d.user.Perm.Create || !d.Check(r.URL.Path) {
 			return http.StatusForbidden, nil
+		}
+
+		uploadLength, err := getUploadLength(r)
+		if err != nil || uploadLength < 0 {
+			return http.StatusBadRequest, fmt.Errorf("invalid upload length: %w", err)
 		}
 
 		file, err := files.NewFileInfo(&files.FileOptions{
@@ -82,8 +120,6 @@ func tusPostHandler(cache UploadCache) handleFunc {
 			return errToStatus(err), err
 		}
 
-		fileFlags := os.O_CREATE | os.O_WRONLY
-
 		// if file exists
 		if file != nil {
 			if file.IsDir {
@@ -100,47 +136,71 @@ func tusPostHandler(cache UploadCache) handleFunc {
 				return http.StatusForbidden, nil
 			}
 
-			fileFlags |= os.O_TRUNC
-		}
-
-		openFile, err := d.user.Fs.OpenFile(r.URL.Path, fileFlags, d.settings.FileMode)
-		if err != nil {
-			return errToStatus(err), err
-		}
-		defer openFile.Close()
-
-		file, err = files.NewFileInfo(&files.FileOptions{
-			Fs:         d.user.Fs,
-			Path:       r.URL.Path,
-			Modify:     d.user.Perm.Modify,
-			Expand:     false,
-			ReadHeader: false,
-			Checker:    d,
-			Content:    false,
-		})
-		if err != nil {
-			return errToStatus(err), err
-		}
-
-		uploadLength, err := getUploadLength(r)
-		if err != nil || uploadLength < 0 {
-			return http.StatusBadRequest, fmt.Errorf("invalid upload length: %w", err)
 		}
 
 		// Enables the user to utilize the PATCH endpoint for uploading file data.
 		// The removal callback deletes an abandoned upload through the user's
 		// scoped filesystem, so eviction cannot follow a symlink out of scope.
+		// The session is claimed before any file is touched: a rejected
+		// concurrent creation (409) must not truncate the active session's
+		// partial file, and an expired session's partial file is removed here,
+		// through its own callback, before the new session opens the path.
 		uploadPath := r.URL.Path
-		cache.Register(file.RealPath(), uploadLength, func() error {
+		var realPath string
+		if file != nil {
+			realPath = file.RealPath()
+		} else {
+			// The target does not exist yet, so resolve its eventual on-disk
+			// path the same way FileInfo.RealPath does.
+			realPath = r.URL.Path
+			if realPathFs, ok := d.user.Fs.(interface {
+				RealPath(name string) (fPath string, err error)
+			}); ok {
+				if rp, rpErr := realPathFs.RealPath(r.URL.Path); rpErr == nil {
+					realPath = rp
+				}
+			}
+		}
+		sessionID := newUploadSessionID()
+		key := uploadKey{
+			UserID:    d.user.ID,
+			Path:      realPath,
+			SessionID: sessionID,
+		}
+		if err := cache.Register(key, uploadLength, func() error {
 			return d.user.Fs.Remove(uploadPath)
-		})
+		}); err != nil {
+			if errors.Is(err, ErrUploadInProgress) {
+				return http.StatusConflict, err
+			}
+			return http.StatusInternalServerError, err
+		}
+
+		// The session owns the path now; creating/truncating the target file
+		// cannot disturb any competing session because none was allowed in.
+		fileFlags := os.O_CREATE | os.O_WRONLY
+		if file != nil {
+			fileFlags |= os.O_TRUNC
+		}
+		openFile, err := d.user.Fs.OpenFile(r.URL.Path, fileFlags, d.settings.FileMode)
+		if err != nil {
+			cache.Complete(key)
+			return errToStatus(err), err
+		}
+		_ = openFile.Close()
 
 		basePath := "/" + strings.Trim(strings.TrimSpace(d.server.BaseURL), "/")
 		if basePath == "/" {
 			basePath = ""
 		}
 
-		w.Header().Set("Location", basePath+"/api/tus"+r.URL.EscapedPath())
+		location := basePath + "/api/tus" + r.URL.EscapedPath()
+		// Preserve the override flag (if any) and append the session id. The
+		// tus client treats the Location as an opaque URL and replays it
+		// verbatim on HEAD/PATCH, which is how the session reaches the cache.
+		query := r.URL.Query()
+		query.Set(uploadSessionQuery, sessionID)
+		w.Header().Set("Location", location+"?"+query.Encode())
 		return http.StatusCreated, nil
 	})
 }
@@ -164,7 +224,7 @@ func tusHeadHandler(cache UploadCache) handleFunc {
 			return errToStatus(err), err
 		}
 
-		uploadLength, err := cache.GetLength(file.RealPath())
+		uploadLength, err := cache.GetLength(uploadSessionKey(d, file.RealPath(), r))
 		if err != nil {
 			return http.StatusNotFound, err
 		}
@@ -218,7 +278,8 @@ func tusPatchUpload(w http.ResponseWriter, r *http.Request, d *data, cache Uploa
 		return errToStatus(err), err
 	}
 
-	uploadLength, err := cache.GetLength(file.RealPath())
+	key := uploadSessionKey(d, file.RealPath(), r)
+	uploadLength, err := cache.GetLength(key)
 	if err != nil {
 		return http.StatusNotFound, err
 	}
@@ -228,7 +289,7 @@ func tusPatchUpload(w http.ResponseWriter, r *http.Request, d *data, cache Uploa
 	}
 
 	// Prevent the upload from being evicted during the transfer
-	stop := keepUploadActive(cache, file.RealPath())
+	stop := keepUploadActive(cache, key)
 	defer stop()
 
 	switch {
@@ -286,7 +347,7 @@ func tusPatchUpload(w http.ResponseWriter, r *http.Request, d *data, cache Uploa
 	w.Header().Set("Upload-Offset", strconv.FormatInt(newOffset, 10))
 
 	if newOffset >= uploadLength {
-		cache.Complete(file.RealPath())
+		cache.Complete(key)
 		_ = d.RunHook(func() error { return nil }, "upload", r.URL.Path, "", d.user)
 	}
 
@@ -311,7 +372,8 @@ func tusDeleteHandler(cache UploadCache) handleFunc {
 			return errToStatus(err), err
 		}
 
-		_, err = cache.GetLength(file.RealPath())
+		key := uploadSessionKey(d, file.RealPath(), r)
+		_, err = cache.GetLength(key)
 		if err != nil {
 			return http.StatusNotFound, err
 		}
@@ -321,7 +383,7 @@ func tusDeleteHandler(cache UploadCache) handleFunc {
 			return errToStatus(err), err
 		}
 
-		cache.Complete(file.RealPath())
+		cache.Complete(key)
 
 		return http.StatusNoContent, nil
 	})
