@@ -84,6 +84,7 @@ var shareListHandler = withPermShare(func(w http.ResponseWriter, r *http.Request
 		return s[i].Expire < s[j].Expire
 	})
 
+	s = uniqueShareLinks(s)
 	return renderJSON(w, r, toShareResponses(s))
 })
 
@@ -105,8 +106,29 @@ var shareGetsHandler = withPermShare(func(w http.ResponseWriter, r *http.Request
 		return http.StatusInternalServerError, err
 	}
 
+	s = uniqueShareLinks(s)
 	return renderJSON(w, r, toShareResponses(s))
 })
+
+// uniqueShareLinks removes repeated primary keys from a list returned by a
+// storage backend. Share hashes are stable identities; concurrent path
+// migrations must never make the management list render the same record twice.
+// Distinct shares for the same path (different hashes/passwords) are retained.
+func uniqueShareLinks(links []*share.Link) []*share.Link {
+	seen := make(map[string]struct{}, len(links))
+	out := make([]*share.Link, 0, len(links))
+	for _, link := range links {
+		if link == nil || link.Hash == "" {
+			continue
+		}
+		if _, ok := seen[link.Hash]; ok {
+			continue
+		}
+		seen[link.Hash] = struct{}{}
+		out = append(out, link)
+	}
+	return out
+}
 
 func getSharesForAdminPath(d *data, path string) ([]*share.Link, error) {
 	links, err := d.store.Share.All()

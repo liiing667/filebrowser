@@ -268,7 +268,22 @@ func resourcePatchHandler(fileCache FileCache) handleFunc {
 		}
 
 		err = d.RunHook(func() error {
-			return patchAction(r.Context(), action, src, dst, d, fileCache)
+			if err := patchAction(r.Context(), action, src, dst, d, fileCache); err != nil {
+				return err
+			}
+
+			// Share records persist scope-relative paths. Move them in the same
+			// request as the filesystem rename so refresh/reopen and already
+			// distributed share hashes resolve to the new location. A metadata
+			// failure is returned instead of reporting a successful move whose
+			// share scope is still stale.
+			if action == "rename" {
+				if err := moveSharesForRename(d, src, dst); err != nil {
+					log.Printf("WARNING: failed to move share paths after rename %q -> %q: %v", src, dst, err)
+					return err
+				}
+			}
+			return nil
 		}, action, src, dst, d.user)
 
 		return errToStatus(err), err

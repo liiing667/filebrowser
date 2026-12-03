@@ -1,6 +1,7 @@
 package share
 
 import (
+	"sync"
 	"time"
 
 	fberrors "github.com/filebrowser/filebrowser/v2/errors"
@@ -21,6 +22,12 @@ type StorageBackend interface {
 // Storage is a storage.
 type Storage struct {
 	back StorageBackend
+
+	// moveMu serializes read-modify-write path relocations. Share hashes are
+	// the primary keys, but concurrent prefix moves can otherwise interleave
+	// their scans and saves. Serializing the migration keeps the persisted
+	// list deterministic and prevents stale prefix rewrites.
+	moveMu sync.Mutex
 }
 
 // NewStorage creates a share links storage from a backend.
