@@ -6,12 +6,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	gopath "path"
 	"path/filepath"
 	"strings"
 
 	libErrors "github.com/filebrowser/filebrowser/v2/errors"
 	imgErrors "github.com/filebrowser/filebrowser/v2/img"
+	"github.com/filebrowser/filebrowser/v2/rules"
 )
 
 // slashClean canonicalizes a virtual path to the absolute, "/"-separated,
@@ -50,10 +50,7 @@ func cleanSeparators(name, sep string) string {
 	if sep != "/" {
 		name = strings.ReplaceAll(name, sep, "/")
 	}
-	if name == "" || name[0] != '/' {
-		name = "/" + name
-	}
-	return gopath.Clean(name)
+	return rules.CanonicalPath(name)
 }
 
 func renderJSON(w http.ResponseWriter, _ *http.Request, data interface{}) (int, error) {

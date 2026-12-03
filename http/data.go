@@ -1,6 +1,7 @@
 package fbhttp
 
 import (
+	"errors"
 	"log"
 	"net/http"
 	gopath "path"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/tomasen/realip"
 
+	"github.com/filebrowser/filebrowser/v2/files"
 	"github.com/filebrowser/filebrowser/v2/rules"
 	"github.com/filebrowser/filebrowser/v2/runner"
 	"github.com/filebrowser/filebrowser/v2/settings"
@@ -35,33 +37,85 @@ type data struct {
 
 // Check implements rules.Checker.
 func (d *data) Check(path string) bool {
-	if d.user.HideDotfiles && rules.MatchHidden(d.rulePath(path)) {
+	virtualPath := d.rulePath(path)
+
+	// The hidden-file preference is a hard display/read gate evaluated on the
+	// canonical virtual identity, so a path variant cannot dodge it.
+	if d.user.HideDotfiles && rules.MatchHidden(virtualPath) {
 		return false
 	}
 
-	return d.CheckRules(path)
+	// Global rules are applied first, then the user's own rules; a matching
+	// user rule is the later decision and therefore wins (e.g. a per-user
+	// deny overrides a global allow for the same virtual name).
+	if !d.decideRules(virtualPath) {
+		return false
+	}
+
+	// A symlink carries an allowed lexical name but may land on a different
+	// identity that the rules (or the hidden-file preference) deny. Evaluate
+	// the resolved target with the same decision so listings and content reads
+	// can never disagree through a link, including nested chains.
+	return d.checkResolvedIdentity(path, virtualPath)
 }
 
 // CheckRules reports whether the global and user rules allow path. Unlike
 // Check, it ignores HideDotfiles: hiding dotfiles is a display preference, so
 // it must not stop a user from operating on a tree that contains one.
 func (d *data) CheckRules(path string) bool {
-	path = d.rulePath(path)
+	return d.decideRules(d.rulePath(path))
+}
 
+// decideRules evaluates global rules followed by user rules against an
+// already-canonical virtual path. Within each tier rules are applied in
+// authoring order and the last matching rule wins; the user tier runs last, so
+// a user decision always takes precedence over the global one.
+func (d *data) decideRules(virtualPath string) bool {
 	allow := true
 	for _, rule := range d.settings.Rules {
-		if rule.Matches(path, d.server.CaseInsensitiveFs) {
+		if rule.Matches(virtualPath, d.server.CaseInsensitiveFs) {
 			allow = rule.Allow
 		}
 	}
-
 	for _, rule := range d.user.Rules {
-		if rule.Matches(path, d.server.CaseInsensitiveFs) {
+		if rule.Matches(virtualPath, d.server.CaseInsensitiveFs) {
 			allow = rule.Allow
 		}
 	}
-
 	return allow
+}
+
+// checkResolvedIdentity re-applies the hidden-file and rule decisions to the
+// canonical virtual identity a symlink chain actually resolves to. It is a
+// no-op for ordinary paths (the resolved identity equals the lexical one).
+// Resolution failures for not-yet-existing paths leave the lexical decision in
+// charge; scope escapes on a confining filesystem are denied here as well,
+// matching the ScopedFs operation guard.
+func (d *data) checkResolvedIdentity(reqPath, lexicalVirtual string) bool {
+	targetVirtual, confined, linked, err := files.ResolveVirtualPath(d.user.Fs, reqPath)
+	if err != nil {
+		if errors.Is(err, files.ErrScopeEscapes) {
+			return false
+		}
+		// The path may not exist yet (a create/rename target) or the
+		// filesystem cannot resolve it; the lexical decision and the
+		// filesystem layer own those cases.
+		return true
+	}
+	if !linked || !confined {
+		// Opt-in follow-external mode uses a bare BasePathFs; the administrator
+		// explicitly accepted external targets, and ordinary paths need no
+		// extra decision; keep the lexical decision in both cases.
+		return true
+	}
+	targetRulePath := d.rulePath(targetVirtual)
+	if targetRulePath == lexicalVirtual {
+		return true
+	}
+	if d.user.HideDotfiles && rules.MatchHidden(targetRulePath) {
+		return false
+	}
+	return d.decideRules(targetRulePath)
 }
 
 // rulePath canonicalizes path into the form the rules are written in.
@@ -78,7 +132,7 @@ func (d *data) rulePath(path string) string {
 	// back to the user's original scope before matching rules, otherwise rules
 	// targeting paths below the share root would be silently bypassed.
 	if d.checkerPrefix != "" {
-		path = gopath.Join(d.checkerPrefix, path)
+		path = rules.CanonicalPath(gopath.Join(d.checkerPrefix, path))
 	}
 
 	return path

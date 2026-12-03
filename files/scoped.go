@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -82,25 +83,31 @@ func (s *ScopedFs) guard(name string) error {
 	return nil
 }
 
-// within reports whether the on-disk target of p — after resolving any symbolic
-// links — stays within the scoped root. It exists to stop a symlink that lives
-// lexically inside the scope but points outside it from being followed for
-// reads, writes, or shares.
+// ErrScopeEscapes marks a resolved path that leaves the root of a confining
+// ScopedFs.
+var ErrScopeEscapes = errors.New("resolved path escapes the scoped filesystem root")
+
+// resolve follows symbolic links in p and returns the final resolved on-disk
+// path together with the real (symlink-resolved) scoped root. It is the shared
+// core of within and ScopedFs.ResolveVirtual.
 //
 // Paths that do not exist yet (e.g. a brand-new file being created) are
 // validated against their nearest existing ancestor, so legitimate new files
 // are always allowed. A dangling symlink — a link whose target does not exist
 // yet — is the exception: it is followed to where it points and validated
 // there, so a write cannot dereference the link to create a file outside the
-// scope.
-func (s *ScopedFs) within(p string) (bool, error) {
-	root, err := filepath.EvalSymlinks(afero.FullBaseFsPath(s.base, "/"))
+// scope. Nested chains are followed hop by hop up to maxSymlinkHops.
+func (s *ScopedFs) resolve(p string) (resolved, root string, linked bool, err error) {
+	root, err = filepath.EvalSymlinks(afero.FullBaseFsPath(s.base, "/"))
 	if err != nil {
-		return false, err
+		return "", "", false, err
 	}
 
 	target := afero.FullBaseFsPath(s.base, p)
-	resolved, err := filepath.EvalSymlinks(target)
+	// Detect symlink components on the lexical path up front (the successful
+	// EvalSymlinks below hides which components were links).
+	linked = diskPathHasSymlink(afero.FullBaseFsPath(s.base, "/"), target)
+	resolved, err = filepath.EvalSymlinks(target)
 	// When target does not resolve, work out where the operation would actually
 	// land. A non-existent regular path resolves to the file that would be
 	// created inside its containing directory, so walk up to the nearest
@@ -110,13 +117,14 @@ func (s *ScopedFs) within(p string) (bool, error) {
 	// the link and create the file out of bounds.
 	for hops := 0; errors.Is(err, fs.ErrNotExist); {
 		if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			linked = true
 			hops++
 			if hops > maxSymlinkHops {
-				return false, os.ErrPermission
+				return "", root, linked, os.ErrPermission
 			}
 			dest, rerr := os.Readlink(target)
 			if rerr != nil {
-				return false, rerr
+				return "", root, linked, rerr
 			}
 			if !filepath.IsAbs(dest) {
 				// Resolve the link relative to the directory that really contains
@@ -126,7 +134,7 @@ func (s *ScopedFs) within(p string) (bool, error) {
 				// because os.Lstat above already traversed it.
 				base, berr := filepath.EvalSymlinks(filepath.Dir(target))
 				if berr != nil {
-					return false, berr
+					return "", root, linked, berr
 				}
 				dest = filepath.Join(base, dest)
 			}
@@ -141,6 +149,18 @@ func (s *ScopedFs) within(p string) (bool, error) {
 		resolved, err = filepath.EvalSymlinks(target)
 	}
 	if err != nil {
+		return "", root, linked, err
+	}
+	return resolved, root, linked, nil
+}
+
+// within reports whether the on-disk target of p — after resolving any symbolic
+// links, including nested chains — stays within the scoped root. It exists to
+// stop a symlink that lives lexically inside the scope but points outside it
+// from being followed for reads, writes, or shares.
+func (s *ScopedFs) within(p string) (bool, error) {
+	resolved, root, _, err := s.resolve(p)
+	if err != nil {
 		return false, err
 	}
 
@@ -154,6 +174,137 @@ func (s *ScopedFs) within(p string) (bool, error) {
 	}
 
 	return resolved == root || strings.HasPrefix(resolved, prefix), nil
+}
+
+// ResolveVirtual returns the canonical slash-separated virtual path of the
+// target p actually resolves to, relative to the scoped root. Unlike the
+// lexical name a caller handed in, this identity follows nested symlink
+// chains, so rule and hidden-file checks can be applied to the file that will
+// really be read. When the resolved target escapes the scope it returns
+// ErrScopeEscapes.
+func (s *ScopedFs) ResolveVirtual(p string) (string, bool, error) {
+	resolved, root, linked, err := s.resolve(p)
+	if err != nil {
+		return "", false, err
+	}
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil {
+		return "", linked, err
+	}
+	if rel == "." {
+		return "/", linked, nil
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", linked, ErrScopeEscapes
+	}
+	return "/" + filepath.ToSlash(rel), linked, nil
+}
+
+// WithinScope reports whether p's resolved target stays within fsys's root.
+// It is the scope-aware successor of the historical files.WithinScope helper
+// and supports both the confining ScopedFs and a bare afero.BasePathFs (used
+// when FollowExternalSymlinks is enabled). Filesystems without a scope layer
+// are considered in-scope.
+func WithinScope(fsys afero.Fs, p string) (bool, error) {
+	switch f := fsys.(type) {
+	case *ScopedFs:
+		return f.within(p)
+	case *afero.BasePathFs:
+		_, confined, _, err := resolveBasePathVirtual(f, p)
+		if err != nil {
+			return false, err
+		}
+		return confined, nil
+	default:
+		return true, nil
+	}
+}
+
+// ResolveVirtualPath maps a virtual path to the canonical virtual identity of
+// the file it resolves to through symlinks, relative to fsys's root. The
+// boolean reports whether the target stays inside the root; a confining
+// ScopedFs reports ErrScopeEscapes instead of an out-of-root identity.
+func ResolveVirtualPath(fsys afero.Fs, p string) (virtual string, confined bool, linked bool, err error) {
+	switch f := fsys.(type) {
+	case *ScopedFs:
+		v, l, err := f.ResolveVirtual(p)
+		if errors.Is(err, ErrScopeEscapes) {
+			return "", false, l, ErrScopeEscapes
+		}
+		if err != nil {
+			return "", false, l, err
+		}
+		return v, true, l, nil
+	case *afero.BasePathFs:
+		v, c, l, err := resolveBasePathVirtual(f, p)
+		return v, c, l, err
+	default:
+		// No scope/symlink layer to inspect: the cleaned lexical name is the
+		// only identity available.
+		return canonicalSlash(p), true, false, nil
+	}
+}
+
+// resolveBasePathVirtual resolves p inside a bare BasePathFs and maps the real
+// target back to a slash virtual path relative to the base root.
+func resolveBasePathVirtual(b *afero.BasePathFs, p string) (string, bool, bool, error) {
+	root := afero.FullBaseFsPath(b, "/")
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	target := afero.FullBaseFsPath(b, p)
+	linked := diskPathHasSymlink(afero.FullBaseFsPath(b, "/"), target)
+	resolved, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", false, linked, err
+	}
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil {
+		return "", false, linked, err
+	}
+	if rel == "." {
+		return "/", true, linked, nil
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "/" + filepath.ToSlash(rel), false, linked, nil
+	}
+	return "/" + filepath.ToSlash(rel), true, linked, nil
+}
+
+// diskPathHasSymlink reports whether any component of full below root is a
+// symbolic link. Components that do not exist yet make the answer false for
+// the not-yet-created tail; the resolution loop handles dangling links.
+func diskPathHasSymlink(root, full string) bool {
+	rel, err := filepath.Rel(root, full)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	cur := root
+	for _, comp := range strings.Split(filepath.ToSlash(rel), "/") {
+		if comp == "" || comp == "." {
+			continue
+		}
+		cur = filepath.Join(cur, comp)
+		fi, lerr := os.Lstat(cur)
+		if lerr != nil {
+			return false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalSlash normalizes a virtual name to an absolute slash path.
+func canonicalSlash(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return path.Clean(p)
 }
 
 func (s *ScopedFs) Create(name string) (afero.File, error) {
