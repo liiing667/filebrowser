@@ -162,6 +162,9 @@ func resourcePostHandler(fileCache FileCache) handleFunc {
 				return http.StatusForbidden, nil
 			}
 
+			unlockPreviewPath := previewPathGates.Lock(file.RealPath())
+			defer unlockPreviewPath()
+
 			err = delThumbs(r.Context(), fileCache, file)
 			if err != nil {
 				return errToStatus(err), err
@@ -187,37 +190,58 @@ func resourcePostHandler(fileCache FileCache) handleFunc {
 	})
 }
 
-var resourcePutHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-	if !d.user.Perm.Modify || !d.Check(r.URL.Path) {
-		return http.StatusForbidden, nil
-	}
-
-	// Only allow PUT for files.
-	if strings.HasSuffix(r.URL.Path, "/") {
-		return http.StatusMethodNotAllowed, nil
-	}
-
-	exists, err := afero.Exists(d.user.Fs, r.URL.Path)
-	if err != nil {
-		return http.StatusInternalServerError, err
-	}
-	if !exists {
-		return http.StatusNotFound, nil
-	}
-
-	err = d.RunHook(func() error {
-		info, writeErr := writeFile(d.user.Fs, r.URL.Path, r.Body, d.settings.FileMode, d.settings.DirMode)
-		if writeErr != nil {
-			return writeErr
+func resourcePutHandler(fileCache FileCache) handleFunc {
+	return withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
+		if !d.user.Perm.Modify || !d.Check(r.URL.Path) {
+			return http.StatusForbidden, nil
 		}
 
-		etag := fmt.Sprintf(`"%x%x"`, info.ModTime().UnixNano(), info.Size())
-		w.Header().Set("ETag", etag)
-		return nil
-	}, "save", r.URL.Path, "", d.user)
+		// Only allow PUT for files.
+		if strings.HasSuffix(r.URL.Path, "/") {
+			return http.StatusMethodNotAllowed, nil
+		}
 
-	return errToStatus(err), err
-})
+		exists, err := afero.Exists(d.user.Fs, r.URL.Path)
+		if err != nil {
+			return http.StatusInternalServerError, err
+		}
+		if !exists {
+			return http.StatusNotFound, nil
+		}
+
+		file, err := files.NewFileInfo(&files.FileOptions{
+			Fs:         d.user.Fs,
+			Path:       r.URL.Path,
+			Modify:     d.user.Perm.Modify,
+			Expand:     false,
+			ReadHeader: d.server.TypeDetectionByHeader,
+			Checker:    d,
+		})
+		if err != nil {
+			return errToStatus(err), err
+		}
+
+		unlockPreviewPath := previewPathGates.Lock(file.RealPath())
+		defer unlockPreviewPath()
+
+		if err := delThumbs(r.Context(), fileCache, file); err != nil {
+			return errToStatus(err), err
+		}
+
+		err = d.RunHook(func() error {
+			info, writeErr := writeFile(d.user.Fs, r.URL.Path, r.Body, d.settings.FileMode, d.settings.DirMode)
+			if writeErr != nil {
+				return writeErr
+			}
+
+			etag := fmt.Sprintf(`"%x%x"`, info.ModTime().UnixNano(), info.Size())
+			w.Header().Set("ETag", etag)
+			return nil
+		}, "save", r.URL.Path, "", d.user)
+
+		return errToStatus(err), err
+	})
+}
 
 func resourcePatchHandler(fileCache FileCache) handleFunc {
 	return withUser(func(_ http.ResponseWriter, r *http.Request, d *data) (int, error) {
@@ -350,25 +374,51 @@ func writeFile(afs afero.Fs, dst string, in io.Reader, fileMode, dirMode fs.File
 		return nil, err
 	}
 
-	file, err := afs.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, fileMode)
+	// Write to a same-directory temporary file and publish with rename. This
+	// makes replacement atomic: concurrent raw downloads either keep reading
+	// the previous complete inode or open the new complete path, rather than
+	// observing a truncated destination while bytes are still being copied.
+	tmp, err := afero.TempFile(afs, dir, ".filebrowser-upload-*")
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	tmpName := tmp.Name()
+	cleanup := func() { _ = afs.Remove(tmpName) }
 
-	_, err = io.Copy(file, in)
-	if err != nil {
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		cleanup()
 		return nil, err
 	}
 
-	// Sync the file to ensure all data is written to storage.
-	// to prevent file corruption.
-	if err := file.Sync(); err != nil {
+	// Sync the file to ensure all data is written to storage to prevent
+	// corruption.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
 		return nil, err
 	}
 
-	// Gets the info about the file.
-	info, err := file.Stat()
+	if err := afs.Chmod(tmpName, fileMode); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if err := afs.Rename(tmpName, dst); err != nil {
+		cleanup()
+		return nil, err
+	}
+
+	// Best-effort directory durability after the rename.
+	if dirFile, err := afs.Open(dir); err == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
+	}
+
+	info, err := afs.Stat(dst)
 	if err != nil {
 		return nil, err
 	}

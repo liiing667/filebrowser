@@ -219,6 +219,25 @@ func (i *FileInfo) RealPath() string {
 	return i.Path
 }
 
+// ContentVersion returns a stable identity for the complete bytes currently
+// stored at Path. Preview cache keys must use this content version rather than
+// ModTime alone: a same-named replacement can happen within one timestamp
+// resolution, and some filesystems or upload paths preserve coarse timestamps.
+func (i *FileInfo) ContentVersion() (string, error) {
+	fd, err := i.Fs.Open(i.Path)
+	if err != nil {
+		return "", err
+	}
+	defer fd.Close()
+
+	hash := sha256.New()
+	if _, err := io.Copy(hash, fd); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
 func (i *FileInfo) detectType(modify, saveContent, readHeader bool, calcImgRes bool) error {
 	if IsNamedPipe(i.Mode) {
 		i.Type = "blob"

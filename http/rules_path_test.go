@@ -130,7 +130,7 @@ func TestCanonicalizeRequestPathKeepsTrailingSlash(t *testing.T) {
 		req, _ := http.NewRequest(http.MethodPut, "/newdir/", http.NoBody)
 		req.Header.Set("X-Auth", signed)
 		rec := httptest.NewRecorder()
-		handle(resourcePutHandler, "", st, &settings.Server{}).ServeHTTP(rec, req)
+		handle(resourcePutHandler(diskcache.NewNoOp()), "", st, &settings.Server{}).ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("PUT /newdir/ = %d; want 405", rec.Code)

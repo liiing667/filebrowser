@@ -41,14 +41,54 @@ func (f *FileCache) Store(_ context.Context, key string, value []byte) error {
 		return err
 	}
 
-	if err := afero.WriteFile(f.fs, fileName, value, 0700); err != nil {
+	// Publish through a temporary file in the same directory and an atomic
+	// rename. A reader must never observe a partially written cache generation,
+	// especially when a preview is republished concurrently after a replacement.
+	tmp, err := afero.TempFile(f.fs, filepath.Dir(fileName), ".cache-*")
+	if err != nil {
 		return err
+	}
+	tmpName := tmp.Name()
+	cleanupTemp := func() { _ = f.fs.Remove(tmpName) }
+
+	if _, err := tmp.Write(value); err != nil {
+		_ = tmp.Close()
+		cleanupTemp()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanupTemp()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanupTemp()
+		return err
+	}
+	if err := f.fs.Chmod(tmpName, 0700); err != nil {
+		cleanupTemp()
+		return err
+	}
+	if err := f.fs.Rename(tmpName, fileName); err != nil {
+		cleanupTemp()
+		return err
+	}
+
+	// Best-effort directory sync makes the rename durable after a crash. The
+	// cache is reconstructible, so a sync failure does not invalidate the write.
+	if dir, err := f.fs.Open(filepath.Dir(fileName)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
 	}
 
 	return nil
 }
 
 func (f *FileCache) Load(_ context.Context, key string) (value []byte, exist bool, err error) {
+	mu := f.getScopedLocks(key)
+	mu.Lock()
+	defer mu.Unlock()
+
 	r, ok, err := f.open(key)
 	if err != nil || !ok {
 		return nil, ok, err

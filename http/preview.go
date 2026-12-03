@@ -94,15 +94,35 @@ func handleImagePreview(
 		return errToStatus(err), err
 	}
 
-	cacheKey := previewCacheKey(file, previewSize)
+	unlockPath := previewPathGates.Lock(previewPathKey(file))
+	defer unlockPath()
+
+	source, contentVersion, sourceInfo, err := openPreviewContent(file)
+	if err != nil {
+		return errToStatus(err), err
+	}
+	defer source.Close()
+
+	// Use metadata from the exact open snapshot for the cache identity and
+	// conditional response headers.
+	file.Size = sourceInfo.Size()
+	file.ModTime = sourceInfo.ModTime()
+
+	cacheKey := previewCacheKeyForVersion(file, previewSize, "sha256:"+contentVersion)
 	resizedImage, ok, err := fileCache.Load(r.Context(), cacheKey)
 	if err != nil {
 		return errToStatus(err), err
 	}
 	if !ok {
-		resizedImage, err = createPreview(imgSvc, fileCache, file, previewSize)
+		resizedImage, err = renderPreview(imgSvc, source, previewSize)
 		if err != nil {
 			return errToStatus(err), err
+		}
+		// Publish the complete rendered generation before serving it. The cache
+		// implementation writes atomically, so concurrent readers never see a
+		// partially stored image.
+		if storeErr := fileCache.Store(context.Background(), cacheKey, resizedImage); storeErr != nil {
+			fmt.Printf("failed to cache resized image: %v", storeErr)
 		}
 	}
 
@@ -112,14 +132,7 @@ func handleImagePreview(
 	return 0, nil
 }
 
-func createPreview(imgSvc ImgService, fileCache FileCache,
-	file *files.FileInfo, previewSize PreviewSize) ([]byte, error) {
-	fd, err := file.Fs.Open(file.Path)
-	if err != nil {
-		return nil, err
-	}
-	defer fd.Close()
-
+func renderPreview(imgSvc ImgService, source io.Reader, previewSize PreviewSize) ([]byte, error) {
 	var (
 		width   int
 		height  int
@@ -140,20 +153,50 @@ func createPreview(imgSvc ImgService, fileCache FileCache,
 	}
 
 	buf := &bytes.Buffer{}
-	if err := imgSvc.Resize(context.Background(), fd, width, height, buf, options...); err != nil {
+	if err := imgSvc.Resize(context.Background(), source, width, height, buf, options...); err != nil {
 		return nil, err
 	}
-
-	go func() {
-		cacheKey := previewCacheKey(file, previewSize)
-		if err := fileCache.Store(context.Background(), cacheKey, buf.Bytes()); err != nil {
-			fmt.Printf("failed to cache resized image: %v", err)
-		}
-	}()
 
 	return buf.Bytes(), nil
 }
 
+// createPreview retains the older internal helper shape for tests and callers
+// that do not need an explicit content-version key. New request handling uses
+// renderPreview with a key computed from the exact snapshot being rendered.
+func createPreview(imgSvc ImgService, fileCache FileCache,
+	file *files.FileInfo, previewSize PreviewSize) ([]byte, error) {
+	fd, err := file.Fs.Open(file.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer fd.Close()
+
+	resized, err := renderPreview(imgSvc, fd, previewSize)
+	if err != nil {
+		return nil, err
+	}
+
+	cacheKey := previewCacheKey(file, previewSize)
+	if err := fileCache.Store(context.Background(), cacheKey, resized); err != nil {
+		fmt.Printf("failed to cache resized image: %v", err)
+	}
+
+	return resized, nil
+}
+
 func previewCacheKey(f *files.FileInfo, previewSize PreviewSize) string {
+	version, err := f.ContentVersion()
+	if err != nil {
+		return legacyPreviewCacheKey(f, previewSize)
+	}
+	return previewCacheKeyForVersion(f, previewSize, "sha256:"+version)
+}
+
+func legacyPreviewCacheKey(f *files.FileInfo, previewSize PreviewSize) string {
 	return fmt.Sprintf("%x%x%x", f.RealPath(), f.ModTime.Unix(), previewSize)
+}
+
+func previewCacheKeyForVersion(f *files.FileInfo, previewSize PreviewSize, contentVersion string) string {
+	return fmt.Sprintf("filebrowser-preview/v2\x1f%s\x1f%s\x1f%d\x1f%d",
+		f.RealPath(), contentVersion, f.Size, previewSize)
 }
